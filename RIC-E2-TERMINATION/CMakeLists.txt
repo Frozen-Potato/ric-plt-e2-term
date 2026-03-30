@@ -47,7 +47,8 @@ include_directories(RIC-E2-TERMINATION
         RIC-E2-TERMINATION/3rdparty/prometheus-cpp
         RIC-E2-TERMINATION/3rdparty/prometheus-cpp/core/include
         RIC-E2-TERMINATION/3rdparty
-        cmake-modules)
+        cmake-modules
+        /usr/include)
 
 #E2AP library
 file(GLOB E2AP_ASN_MODULE_SRCS "RIC-E2-TERMINATION/3rdparty/oranE2/*.c")
@@ -79,8 +80,6 @@ include_directories(RIC-E2-TERMINATION/TEST/T1)
 include_directories(RIC-E2-TERMINATION/TEST/T2)
 
 
-add_definitions(-DBOOST_LOG_DYN_LINK)
-
 link_libraries(nsl
         sctp
         gcov
@@ -88,24 +87,19 @@ link_libraries(nsl
         m
         dl
         mdclog
-        rmr_si
+        nats
         asn1codec
         asn1ce2smcodec
         boost_system
-        boost_log_setup
-        boost_log
         boost_date_time
         boost_thread
         boost_system
         rt
         tbb
         boost_filesystem
-        cgreen
         prometheus-cpp-core
         prometheus-cpp-pull
-        prometheus-cpp-push
         z
-        curl
         pthread)
 
 add_executable(e2 RIC-E2-TERMINATION/sctpThread.cpp
@@ -121,55 +115,52 @@ add_executable(e2 RIC-E2-TERMINATION/sctpThread.cpp
         #        RIC-E2-TERMINATION/3rdparty/pugixml/src/pugixml.hpp
         #        RIC-E2-TERMINATION/BuildXml.h
         )
-target_link_libraries(e2 libasn1ce2smcodec.a)
-target_link_libraries(e2 librmr_si.a)
-target_link_libraries(e2 libicui18n.a)
-target_link_libraries(e2 libicuuc.a)
-target_link_libraries(e2 libicudata.a)
-target_link_libraries(e2 prometheus-cpp-core.a)
-target_link_libraries(e2 prometheus-cpp-pull.a)
-target_link_libraries(e2 prometheus-cpp-push.a)
+target_link_libraries(e2 prometheus-cpp-core prometheus-cpp-pull)
 
 #target_link_libraries(e2 libnng.a)
 
+if(EXISTS "${CMAKE_SOURCE_DIR}/RIC-E2-TERMINATION/TEST/ConfigurationFileTest/testConfigFile.cpp")
 add_executable(testConfigFile
         RIC-E2-TERMINATION/ReadConfigFile.h
         RIC-E2-TERMINATION/TEST/ConfigurationFileTest/testConfigFile.cpp)
+endif()
 
+if(EXISTS "${CMAKE_SOURCE_DIR}/RIC-E2-TERMINATION/TEST/base64/testBase64.cpp")
 add_executable(b64Test
         RIC-E2-TERMINATION/base64.cpp
         RIC-E2-TERMINATION/base64.h
         RIC-E2-TERMINATION/TEST/base64/testBase64.cpp)
+endif()
 
 
+if(EXISTS "${CMAKE_SOURCE_DIR}/RIC-E2-TERMINATION/TEST/testAsn/sctpClient/sctpClient.cpp")
 add_executable(sctpClient
         RIC-E2-TERMINATION/TEST/testAsn/sctpClient/sctpClient.cpp
         RIC-E2-TERMINATION/TEST/testAsn/sctpClient/sctpClient.h
-        RIC-E2-TERMINATION/TEST/testAsn/rmrClient/rmrClient.h
         RIC-E2-TERMINATION/TEST/testAsn/httpServer/HttpServer.cpp
         RIC-E2-TERMINATION/TEST/testAsn/httpServer/HttpServer.h
         RIC-E2-TERMINATION/base64.h
         RIC-E2-TERMINATION/base64.cpp
         RIC-E2-TERMINATION/TEST/T1/E2Builder.h
-
-        #RIC-E2-TERMINATION/TEST/T1/Test1.cpp
-        #RIC-E2-TERMINATION/TEST/T1/
         )
 target_link_libraries(sctpClient libpistache.so)
-target_link_libraries(sctpClient librmr_si.a)
+endif()
 
+if(EXISTS "${CMAKE_SOURCE_DIR}/RIC-E2-TERMINATION/TEST/testAsn/setUpMessages/SetUpMessages.cpp")
 add_executable(setUpMessages
         RIC-E2-TERMINATION/TEST/testAsn/setUpMessages/SetUpMessages.cpp
         RIC-E2-TERMINATION/BuildRunName.h
         )
+endif()
 
 #find_package(RapidJSON)
 
+if(EXISTS "${CMAKE_SOURCE_DIR}/RIC-E2-TERMINATION/TEST/e2test.cpp")
 add_executable(teste2
         RIC-E2-TERMINATION/TEST/e2test.h
         RIC-E2-TERMINATION/TEST/e2test.cpp
         )
-
+endif()
 
 # Locate GTest
 string(REPLACE " " ";" REPLACED_FLAGS ${CMAKE_CXX_FLAGS})
@@ -177,6 +168,7 @@ string(CONCAT FINAL_FLAG ${REPLACED_FLAGS} ";-DUNIT_TEST")
 find_package(GTest REQUIRED)
 include_directories(${GTEST_INCLUDE_DIRS})
 # Link runTests with what we want to test and the GTest and pthread library
+if(EXISTS "/opt/e2/RIC-E2-TERMINATION/TEST/sctp_thread_test.cpp")
 add_executable(sctp_test /opt/e2/RIC-E2-TERMINATION/TEST/sctp_thread_test.cpp
         RIC-E2-TERMINATION/sctpThread.h
         RIC-E2-TERMINATION/sctpThread.cpp
@@ -186,6 +178,7 @@ add_executable(sctp_test /opt/e2/RIC-E2-TERMINATION/TEST/sctp_thread_test.cpp
         )
 target_link_libraries(sctp_test ${GTEST_LIBRARIES} pthread)
 target_compile_options(sctp_test PRIVATE ${FINAL_FLAG})
+endif()
 
 
 if (CMAKE_BUILD_TYPE STREQUAL "Debug")

@@ -55,20 +55,13 @@
 #include <future>
 #include <bitset>
 
-#include <rmr/rmr.h>
-#include <rmr/RIC_message_types.h>
+#include "nats_msg_buf.h"
 #include <mdclog/mdclog.h>
 #include <functional>
 #include <iostream>
 
 #include <boost/algorithm/string/predicate.hpp>
 #include <boost/lexical_cast.hpp>
-#include <boost/move/utility.hpp>
-#include <boost/log/sources/logger.hpp>
-#include <boost/log/sources/record_ostream.hpp>
-#include <boost/log/sources/global_logger_storage.hpp>
-#include <boost/log/utility/setup/file.hpp>
-#include <boost/log/utility/setup/common_attributes.hpp>
 #include <boost/filesystem.hpp>
 
 #include <mdclog/mdclog.h>
@@ -90,11 +83,11 @@
 #include <zlib.h>
 #include <prometheus/counter.h>
 #include <prometheus/exposer.h>
-#include <prometheus/gateway.h>
 #include <prometheus/registry.h>
 
 using namespace prometheus;
 
+#include <sys/eventfd.h>
 #include "mapWrapper.h"
 
 #include "base64.h"
@@ -102,12 +95,6 @@ using namespace prometheus;
 #include "ReadConfigFile.h"
 
 using namespace std;
-namespace logging = boost::log;
-namespace src = boost::log::sources;
-namespace keywords = boost::log::keywords;
-namespace sinks = boost::log::sinks;
-namespace posix_time = boost::posix_time;
-namespace expr = boost::log::expressions;
 
 #define SRC_PORT 36422
 #define SA      struct sockaddr
@@ -132,33 +119,39 @@ enum E2T_Internal_Counters
     E2T_MAX_INTERNAL_COUNTER = 2,
 };
 
+#define MAX_WORKER_THREADS 64
+
 typedef struct sctp_params {
     int      epollTimeOut = -1;
-    uint16_t rmrPort = 0;
     uint16_t sctpPort = SRC_PORT;
-    int      epoll_fd = 0;
+    int      epoll_fd = 0;          /* acceptor epoll: listenFD + inotifyFD */
     int      listenFD = 0;
-    int      rmrListenFd = 0;
     int      inotifyFD = 0;
     int      inotifyWD = 0;
-    void     *rmrCtx = nullptr;
+    /* NATS replaces RMR */
+    natsConnection *natsConn = nullptr;
+    char      natsUrl[256] {"nats://localhost:4222"};
     Sctp_Map_t *sctpMap = nullptr;
     char      ka_message[KA_MESSAGE_SIZE] {};
     int       ka_message_length = 0;
-    char       rmrAddress[256] {}; // "tcp:port number" "tcp:5566" listen to all address on port 5566
+    char      rmrAddress[256] {};   /* kept for config compat, unused at runtime */
+    uint16_t  rmrPort = 0;          /* kept for keep-alive message content */
     char volume[VOLUME_URL_SIZE];
     string myIP {};
     string fqdn {};
     string podName {};
     string configFilePath {};
     string configFileName {};
-    bool trace = true;
+    std::atomic<bool> trace {true};
     shared_ptr<prometheus::Registry> prometheusRegistry;
     string prometheusPort {"8088"};
     Family<Counter> *prometheusFamily;
     Exposer *prometheusExposer = nullptr;
     Counter *e2tCounters[6][2][ProcedureCode_id_RICsubscriptionDeleteRequired + 1] {};
     Counter *e2tInternalCounters[E2T_Internal_Counters::E2T_MAX_INTERNAL_COUNTER] {};
+    /* per-worker-thread resources */
+    int      numWorkers = 0;
+    int      workerPipeFd[MAX_WORKER_THREADS][2] {};
 } sctp_params_t;
 
 // RAN to RIC
@@ -194,15 +187,12 @@ typedef struct ConnectedCU {
 } ConnectedCU_t ;
 
 
-#define MAX_RMR_BUFF_ARRAY 32
 typedef struct RmrMessagesBuffer {
     char ka_message[KA_MESSAGE_SIZE] {};
     int  ka_message_len = 0;
-    void *rmrCtx = nullptr;
-    rmr_mbuf_t *sendMessage= nullptr;
-    //rmr_mbuf_t *sendBufferedMessages[MAX_RMR_BUFF_ARRAY] {};
-    rmr_mbuf_t *rcvMessage= nullptr;
-    //rmr_mbuf_t *rcvBufferedMessages[MAX_RMR_BUFF_ARRAY] {};
+    natsConnection *natsConn = nullptr;   /* replaces rmrCtx */
+    NatsMsgBuf     *sendMessage = nullptr;
+    NatsMsgBuf     *rcvMessage  = nullptr;
 } RmrMessagesBuffer_t;
 
 typedef struct formatedMessage {
@@ -277,7 +267,7 @@ void handleTermInit(sctp_params_t &sctpParams);
 
 void handleConfigChange(sctp_params_t *sctpParams);
 
-void listener(sctp_params_t *params);
+void listener(sctp_params_t *params);  /* legacy — replaced by acceptor()+worker() */
 
 void sendTermInit(sctp_params_t &sctpParams);
 
@@ -368,12 +358,7 @@ int receiveDataFromSctp(struct epoll_event *events,
                         RmrMessagesBuffer_t &rmrMessageBuffer,
                         struct timespec &ts);
 
-/**
- *
- * @param rmrAddress
- * @return
- */
-void getRmrContext(sctp_params_t &pSctpParams);
+void getNatsContext(sctp_params_t &pSctpParams);
 
 /**
  *
@@ -430,13 +415,11 @@ void asnUnSuccsesfulMsg(E2AP_PDU_t *pdu,
                         ReportingMessages_t &message,
                         RmrMessagesBuffer_t &rmrMessageBuffer);
 
-/**
- *
- * @param rmrMessageBuffer
- * @param message
- * @return
- */
 int sendRmrMessage(RmrMessagesBuffer_t &rmrMessageBuffer, ReportingMessages_t &message);
+
+void worker(int id, sctp_params_t *params);
+void acceptor(sctp_params_t *params);
+void natsDispatchThread(sctp_params_t *params);
 /**
  *
  * @param epoll_fd

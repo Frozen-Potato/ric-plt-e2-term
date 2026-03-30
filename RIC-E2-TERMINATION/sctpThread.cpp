@@ -35,7 +35,6 @@
 #include <arpa/inet.h>
 
 using namespace std;
-//using namespace std::placeholders;
 using namespace boost::filesystem;
 using namespace prometheus;
 
@@ -56,12 +55,13 @@ static void catch_function(int signal) {
 }
 
 
-BOOST_LOG_INLINE_GLOBAL_LOGGER_DEFAULT(my_logger, src::logger_mt)
-
-boost::shared_ptr<sinks::synchronous_sink<sinks::text_file_backend>> boostLogger;
-// double cpuClock = 0.0;
-bool jsonTrace = false;
+/* file logging disabled — Boost log removed */
+bool jsonTrace = false;   /* kept for buildJsonMessage guard, always false */
 std::map<std::string, E2NodeConnectionHandling> connectionHandlingPerE2NodeMap;
+static std::mutex connectionHandlingMapMutex;
+
+/* thread-local epoll fd for each worker thread */
+static thread_local int tl_worker_epoll_fd = -1;
 
 char* getinterfaceip()
 {
@@ -313,7 +313,7 @@ void init_log() {
 //std::atomic<int64_t> rmrCounter{0};
 std::atomic<int64_t> num_of_messages{0};
 std::atomic<int64_t> num_of_XAPP_messages{0};
-static long transactionCounter = 0;
+static std::atomic<long> transactionCounter{0};
 pthread_mutex_t thread_lock;
 
 int buildListeningPort(sctp_params_t &sctpParams) {
@@ -551,28 +551,8 @@ int buildConfiguration(sctp_params_t &sctpParams) {
         mdclog_write(MDCLOG_INFO, "running parameters for instance : %s", sctpParams.ka_message);
     }
 
-    // Files written to the current working directory
-    boostLogger = logging::add_file_log(
-            keywords::file_name = tmpLogFilespec, // to temp directory
-            keywords::rotation_size = 10 * 1024 * 1024,
-            keywords::time_based_rotation = sinks::file::rotation_at_time_interval(posix_time::hours(1)),
-            keywords::format = "%Message%"
-            //keywords::format = "[%TimeStamp%]: %Message%" // use each tmpStr with time stamp
-    );
-
-    // Setup a destination folder for collecting rotated (closed) files --since the same volume can use rename()
-    boostLogger->locked_backend()->set_file_collector(sinks::file::make_collector(
-            keywords::target = sctpParams.volume
-    ));
-
-    // Upon restart, scan the directory for files matching the file_name pattern
-    boostLogger->locked_backend()->scan_for_files();
-
-    // Enable auto-flushing after each tmpStr record written
-    if (mdclog_level_get() >= MDCLOG_DEBUG) {
-        boostLogger->locked_backend()->auto_flush(true);
-    }
-
+    /* file logging disabled — no Boost log sink created */
+    (void)tmpLogFilespec;
     return 0;
 }
 
@@ -660,22 +640,20 @@ int main(const int argc, char **argv) {
         mdclog_write(MDCLOG_ERR, "failed to open epoll descriptor");
         exit(-1);
     }
-    getRmrContext(sctpParams);
-    if (sctpParams.rmrCtx == nullptr) {
+    getNatsContext(sctpParams);
+    if (sctpParams.natsConn == nullptr) {
         close(sctpParams.epoll_fd);
         exit(-1);
     }
 
     if (buildInotify(sctpParams) == -1) {
-        close(sctpParams.rmrListenFd);
-        rmr_close(sctpParams.rmrCtx);
+        natsConnection_Destroy(sctpParams.natsConn);
         close(sctpParams.epoll_fd);
         exit(-1);
     }
 
     if (buildListeningPort(sctpParams) != 0) {
-        close(sctpParams.rmrListenFd);
-        rmr_close(sctpParams.rmrCtx);
+        natsConnection_Destroy(sctpParams.natsConn);
         close(sctpParams.epoll_fd);
         exit(-1);
     }
@@ -686,24 +664,36 @@ int main(const int argc, char **argv) {
         mdclog_write(MDCLOG_ERR, "failed to init thread lock");
         exit(-1);
     }
-    std::vector<std::thread> threads(num_cpus);
-//    std::vector<std::thread> threads;
 
-    num_cpus = numberOne;
-    for (unsigned int i = numberZero; i < num_cpus; i++) {
-        threads[i] = std::thread(listener, &sctpParams);
+    /* ── per-worker-thread setup ──────────────────────────────────────── */
+    /* Reserve 1 core for acceptor + 1 for NATS dispatch; rest are workers */
+    int totalCores = (int)num_cpus;
+    sctpParams.numWorkers = (totalCores > 2) ? totalCores - 2 : 1;
+    mdclog_write(MDCLOG_INFO, "Starting %d worker threads, 1 acceptor, 1 NATS dispatch (cores=%d)",
+                 sctpParams.numWorkers, totalCores);
 
-        cpu_set_t cpuset;
-        CPU_ZERO(&cpuset);
-        CPU_SET(i, &cpuset);
-        int rc = pthread_setaffinity_np(threads[i].native_handle(), sizeof(cpu_set_t), &cpuset);
-        if (rc != numberZero) {
-            mdclog_write(MDCLOG_ERR, "Error calling pthread_setaffinity_np: %d", rc);
+    for (int w = 0; w < sctpParams.numWorkers; w++) {
+        if (pipe2(sctpParams.workerPipeFd[w], O_NONBLOCK) != 0) {
+            mdclog_write(MDCLOG_ERR, "pipe2 failed for worker %d: %s", w, strerror(errno));
+            exit(-1);
         }
     }
 
+    std::vector<std::thread> threads;
+    threads.reserve((size_t)(sctpParams.numWorkers + 2));
 
-    //loop over term_init until first message from xApp
+    /* Start NATS dispatch thread first so handleTermInit can receive replies */
+    threads.emplace_back(natsDispatchThread, &sctpParams);
+
+    /* Start worker threads */
+    for (int w = 0; w < sctpParams.numWorkers; w++) {
+        threads.emplace_back(worker, w, &sctpParams);
+    }
+
+    /* Start acceptor thread last (it uses epoll_fd which is fully set up) */
+    threads.emplace_back(acceptor, &sctpParams);
+
+    /* Loop over term_init until first message from xApp */
     handleTermInit(sctpParams);
 
     for (auto &t : threads) {
@@ -713,6 +703,283 @@ int main(const int argc, char **argv) {
     return 0;
 }
 #endif
+/* ═══════════════════════════════════════════════════════════════════════════
+ * natsDispatchThread — receives downstream messages from xApps via NATS
+ *   and dispatches them to the correct SCTP connection.
+ * ═══════════════════════════════════════════════════════════════════════════ */
+void natsDispatchThread(sctp_params_t *params) {
+    mdclog_write(MDCLOG_INFO, "NATS dispatch thread started");
+
+    natsSubscription *sub = nullptr;
+    natsStatus s = natsConnection_SubscribeSync(&sub, params->natsConn, "e2t.down.>");
+    if (s != NATS_OK) {
+        mdclog_write(MDCLOG_ERR, "NATS subscribe failed: %s", natsStatus_GetText(s));
+        return;
+    }
+    natsSubscription_SetPendingLimits(sub, -1, -1); /* unlimited pending */
+
+    RmrMessagesBuffer_t rmrMessageBuffer{};
+    rmrMessageBuffer.natsConn    = params->natsConn;
+    rmrMessageBuffer.sendMessage = new NatsMsgBuf();
+    rmrMessageBuffer.rcvMessage  = new NatsMsgBuf();
+    memcpy(rmrMessageBuffer.ka_message, params->ka_message, params->ka_message_length);
+    rmrMessageBuffer.ka_message_len = params->ka_message_length;
+
+    struct timespec ts{};
+
+    while (true) {
+        natsMsg *msg = nullptr;
+        s = natsSubscription_NextMsg(&msg, sub, 1000 /* ms timeout */);
+        if (s == NATS_TIMEOUT) continue;
+        if (s != NATS_OK) {
+            mdclog_write(MDCLOG_ERR, "NATS recv error: %s", natsStatus_GetText(s));
+            usleep(10000);
+            continue;
+        }
+
+        clock_gettime(CLOCK_MONOTONIC, &ts);
+
+        /* Extract metadata from NATS headers */
+        const char *mtypeStr = nullptr;
+        natsMsgHeader_Get(msg, "X-Mtype", &mtypeStr);
+        rmrMessageBuffer.rcvMessage->mtype = mtypeStr ? atoi(mtypeStr) : 0;
+
+        const char *meidStr = nullptr;
+        natsMsgHeader_Get(msg, "X-Meid", &meidStr);
+        if (meidStr) {
+            strncpy((char *)rmrMessageBuffer.rcvMessage->_meid, meidStr, RMR_MAX_MEID - 1);
+            rmrMessageBuffer.rcvMessage->_meid[RMR_MAX_MEID - 1] = '\0';
+        } else {
+            rmrMessageBuffer.rcvMessage->_meid[0] = '\0';
+        }
+
+        /* Copy payload */
+        int dataLen = natsMsg_GetDataLength(msg);
+        if (dataLen > (int)sizeof(rmrMessageBuffer.rcvMessage->payload))
+            dataLen = (int)sizeof(rmrMessageBuffer.rcvMessage->payload);
+        memcpy(rmrMessageBuffer.rcvMessage->payload, natsMsg_GetData(msg), dataLen);
+        rmrMessageBuffer.rcvMessage->len   = dataLen;
+        rmrMessageBuffer.rcvMessage->state = 0;
+
+        num_of_XAPP_messages.fetch_add(numberOne, std::memory_order_release);
+        natsMsg_Destroy(msg);
+
+        if (receiveXappMessages(params->sctpMap, rmrMessageBuffer, ts) != 0) {
+            mdclog_write(MDCLOG_ERR, "Error dispatching NATS message (mtype=%d meid=%s)",
+                         rmrMessageBuffer.rcvMessage->mtype,
+                         rmrMessageBuffer.rcvMessage->_meid);
+        }
+    }
+
+    delete rmrMessageBuffer.sendMessage;
+    delete rmrMessageBuffer.rcvMessage;
+    natsSubscription_Unsubscribe(sub);
+    natsSubscription_Destroy(sub);
+}
+
+/* ═══════════════════════════════════════════════════════════════════════════
+ * worker — one per CPU core; handles SCTP data events on its own epoll fd.
+ *   New connections are delivered via the per-worker pipe by acceptor().
+ * ═══════════════════════════════════════════════════════════════════════════ */
+void worker(int id, sctp_params_t *params) {
+    mdclog_write(MDCLOG_INFO, "Worker thread %d started", id);
+
+    tl_worker_epoll_fd = epoll_create1(0);
+    if (tl_worker_epoll_fd == -1) {
+        mdclog_write(MDCLOG_ERR, "worker %d: epoll_create1 failed: %s", id, strerror(errno));
+        return;
+    }
+
+    /* Register the read end of our pipe so we wake up on new connections */
+    {
+        struct epoll_event ev{};
+        ev.events  = EPOLLIN;
+        ev.data.fd = params->workerPipeFd[id][0];
+        epoll_ctl(tl_worker_epoll_fd, EPOLL_CTL_ADD, params->workerPipeFd[id][0], &ev);
+    }
+
+    RmrMessagesBuffer_t rmrMessageBuffer{};
+    rmrMessageBuffer.natsConn    = params->natsConn;
+    rmrMessageBuffer.sendMessage = new NatsMsgBuf();
+    rmrMessageBuffer.rcvMessage  = nullptr;
+    memcpy(rmrMessageBuffer.ka_message, params->ka_message, params->ka_message_length);
+    rmrMessageBuffer.ka_message_len = params->ka_message_length;
+
+    auto *events = (struct epoll_event *) calloc(MAXEVENTS, sizeof(struct epoll_event));
+    if (!events) {
+        mdclog_write(MDCLOG_ERR, "worker %d: calloc events failed", id);
+        return;
+    }
+
+    ReportingMessages_t message{};
+    int num_of_SCTP_messages = 0;
+
+    while (true) {
+        auto numOfEvents = epoll_wait(tl_worker_epoll_fd, events, MAXEVENTS, -1);
+        if (numOfEvents < 0) {
+            if (errno == EINTR) continue;
+            mdclog_write(MDCLOG_ERR, "worker %d: epoll_wait failed: %s", id, strerror(errno));
+            break;
+        }
+
+        for (int i = 0; i < numOfEvents; i++) {
+            clock_gettime(CLOCK_MONOTONIC, &message.message.time);
+
+            if (events[i].data.fd == params->workerPipeFd[id][0]) {
+                /* New connection handed off by acceptor */
+                ConnectedCU_t *peerInfo = nullptr;
+                ssize_t n = read(params->workerPipeFd[id][0], &peerInfo, sizeof(void *));
+                if (n == sizeof(void *) && peerInfo != nullptr) {
+                    struct epoll_event ev2{};
+                    ev2.events   = EPOLLIN | EPOLLET;
+                    ev2.data.ptr = peerInfo;
+                    if (epoll_ctl(tl_worker_epoll_fd, EPOLL_CTL_ADD,
+                                  peerInfo->fileDescriptor, &ev2) < 0) {
+                        mdclog_write(MDCLOG_ERR, "worker %d: epoll ADD fd %d failed: %s",
+                                     id, peerInfo->fileDescriptor, strerror(errno));
+                        close(peerInfo->fileDescriptor);
+                        free(peerInfo);
+                    }
+                }
+            } else if (events[i].events & (EPOLLERR | EPOLLHUP)) {
+                handlepoll_error(events[i], message, rmrMessageBuffer, params);
+            } else if (events[i].events & EPOLLOUT) {
+                handleEinprogressMessages(events[i], message, rmrMessageBuffer, params);
+            } else {
+                num_of_messages.fetch_add(numberOne, std::memory_order_release);
+                if (mdclog_level_get() >= MDCLOG_DEBUG) {
+                    mdclog_write(MDCLOG_DEBUG, "worker %d: SCTP data event fd=%d",
+                                 id, ((ConnectedCU_t *)events[i].data.ptr)->fileDescriptor);
+                }
+                receiveDataFromSctp(&events[i], params->sctpMap,
+                                    num_of_SCTP_messages, rmrMessageBuffer,
+                                    message.message.time);
+            }
+        }
+    }
+
+    free(events);
+    delete rmrMessageBuffer.sendMessage;
+    close(tl_worker_epoll_fd);
+}
+
+/* ═══════════════════════════════════════════════════════════════════════════
+ * acceptor — dedicated thread that accepts new SCTP connections on listenFD
+ *   and round-robins them to worker threads via pipes.
+ *   Also handles inotify config-change events.
+ * ═══════════════════════════════════════════════════════════════════════════ */
+void acceptor(sctp_params_t *params) {
+    mdclog_write(MDCLOG_INFO, "Acceptor thread started");
+
+    /* params->epoll_fd already has listenFD and inotifyFD registered */
+    auto *events = (struct epoll_event *) calloc(MAXEVENTS, sizeof(struct epoll_event));
+    if (!events) {
+        mdclog_write(MDCLOG_ERR, "acceptor: calloc events failed");
+        return;
+    }
+
+    int nextWorker = 0;
+
+    while (true) {
+        auto numOfEvents = epoll_wait(params->epoll_fd, events, MAXEVENTS, -1);
+        if (numOfEvents < 0) {
+            if (errno == EINTR) continue;
+            mdclog_write(MDCLOG_ERR, "acceptor: epoll_wait failed: %s", strerror(errno));
+            break;
+        }
+
+        for (int i = 0; i < numOfEvents; i++) {
+            if (params->listenFD == events[i].data.fd) {
+                /* Accept all pending connections in a loop (non-blocking) */
+                while (true) {
+                    struct sockaddr in_addr{};
+                    socklen_t in_len = sizeof(in_addr);
+                    char hostBuff[NI_MAXHOST];
+                    char portBuff[NI_MAXSERV];
+
+                    auto *peerInfo = (ConnectedCU_t *)calloc(1, sizeof(ConnectedCU_t));
+                    if (!peerInfo) { break; }
+
+                    peerInfo->sctpParams    = params;
+                    peerInfo->fileDescriptor = accept(params->listenFD, &in_addr, &in_len);
+
+                    if (peerInfo->fileDescriptor == -1) {
+                        free(peerInfo);
+                        if (errno != EAGAIN && errno != EWOULDBLOCK) {
+                            mdclog_write(MDCLOG_ERR, "acceptor: accept error: %s", strerror(errno));
+                        }
+                        break;
+                    }
+
+                    if (setSocketNoBlocking(peerInfo->fileDescriptor) == -1) {
+                        mdclog_write(MDCLOG_ERR, "acceptor: setSocketNoBlocking failed");
+                        close(peerInfo->fileDescriptor);
+                        free(peerInfo);
+                        break;
+                    }
+
+                    /* Enable SCTP data I/O events */
+                    struct sctp_event_subscribe sctpevents{};
+                    sctpevents.sctp_data_io_event = 1;
+                    setsockopt(peerInfo->fileDescriptor, SOL_SCTP, SCTP_EVENTS,
+                               &sctpevents, sizeof(sctpevents));
+
+                    /* Optional SCTP_ASSOC_MAX_RETRANS override */
+                    {
+                        const char *val = getenv("SCTP_ASSOC_MAX_RETRANS");
+                        if (val) {
+                            int iv = atoi(val);
+                            if (iv > 0) {
+                                struct sctp_assocparams ap{};
+                                ap.sasoc_asocmaxrxt = (uint16_t)iv;
+                                setsockopt(peerInfo->fileDescriptor, SOL_SCTP, SCTP_ASSOCINFO,
+                                           &ap, sizeof(ap));
+                            }
+                        }
+                    }
+
+                    auto ans = getnameinfo(&in_addr, in_len,
+                                           hostBuff, NI_MAXHOST,
+                                           portBuff, NI_MAXSERV,
+                                           (unsigned)(NI_NUMERICHOST | NI_NUMERICSERV));
+                    if (ans < 0) {
+                        mdclog_write(MDCLOG_ERR, "acceptor: getnameinfo failed: %s", strerror(errno));
+                        close(peerInfo->fileDescriptor);
+                        free(peerInfo);
+                        break;
+                    }
+                    strncpy(peerInfo->hostName,   hostBuff, NI_MAXHOST - 1);
+                    strncpy(peerInfo->portNumber, portBuff, NI_MAXSERV - 1);
+
+                    peerInfo->isConnected = false;
+                    peerInfo->gotSetup    = false;
+
+                    if (mdclog_level_get() >= MDCLOG_DEBUG) {
+                        mdclog_write(MDCLOG_DEBUG, "acceptor: new fd=%d host=%s port=%s",
+                                     peerInfo->fileDescriptor, hostBuff, portBuff);
+                    }
+
+                    /* Hand off to next worker round-robin */
+                    int w = nextWorker % params->numWorkers;
+                    nextWorker++;
+                    ssize_t n = write(params->workerPipeFd[w][1], &peerInfo, sizeof(void *));
+                    if (n != sizeof(void *)) {
+                        mdclog_write(MDCLOG_ERR, "acceptor: pipe write failed for worker %d: %s",
+                                     w, strerror(errno));
+                        close(peerInfo->fileDescriptor);
+                        free(peerInfo);
+                    }
+                }
+            } else if (params->inotifyFD == events[i].data.fd) {
+                mdclog_write(MDCLOG_INFO, "acceptor: inotify config change event");
+                handleConfigChange(params);
+            }
+        }
+    }
+
+    free(events);
+}
+
 void handleTermInit(sctp_params_t &sctpParams) {
     sendTermInit(sctpParams);
     //send to e2 manager init of e2 term
@@ -737,30 +1004,24 @@ void handleTermInit(sctp_params_t &sctpParams) {
 }
 
 void sendTermInit(sctp_params_t &sctpParams) {
-    rmr_mbuf_t *msg = rmr_alloc_msg(sctpParams.rmrCtx, sctpParams.ka_message_length);
-    auto count = 0;
+    char subject[32];
+    snprintf(subject, sizeof(subject), "e2t.up.%d", E2_TERM_INIT);
+    int count = 0;
     while (true) {
-        msg->mtype = E2_TERM_INIT;
-        msg->state = 0;
-        rmr_bytes2payload(msg, (unsigned char *)sctpParams.ka_message, sctpParams.ka_message_length);
-        static unsigned char tx[32];
-        auto txLen = snprintf((char *) tx, sizeof tx, "%15ld", transactionCounter++);
-        rmr_bytes2xact(msg, tx, txLen);
-        msg = rmr_send_msg(sctpParams.rmrCtx, msg);
-        if (msg == nullptr) {
-            msg = rmr_alloc_msg(sctpParams.rmrCtx, sctpParams.ka_message_length);
-        } else if (msg->state == 0) {
-            rmr_free_msg(msg);
-            if (mdclog_level_get() >=  MDCLOG_INFO) {
-                mdclog_write(MDCLOG_INFO, "E2_TERM_INIT successfully sent ");
+        natsStatus s = natsConnection_Publish(sctpParams.natsConn,
+                                               subject,
+                                               sctpParams.ka_message,
+                                               sctpParams.ka_message_length);
+        if (s == NATS_OK) {
+            if (mdclog_level_get() >= MDCLOG_INFO) {
+                mdclog_write(MDCLOG_INFO, "E2_TERM_INIT successfully published to NATS");
             }
             return;
-        } else {
-            if (count % 100 == 0) {
-                mdclog_write(MDCLOG_ERR, "Error sending E2_TERM_INIT cause : %s ", translateRmrErrorMessages(msg->state).c_str());
-            }
-            sleep(1);
         }
+        if (count % 100 == 0) {
+            mdclog_write(MDCLOG_ERR, "Error publishing E2_TERM_INIT: %s", natsStatus_GetText(s));
+        }
+        sleep(1);
         count++;
     }
 }
@@ -863,15 +1124,13 @@ void listener(sctp_params_t *params) {
     }
 
     RmrMessagesBuffer_t rmrMessageBuffer{};
-    //create and init RMR
-    rmrMessageBuffer.rmrCtx = params->rmrCtx;
+    rmrMessageBuffer.natsConn    = params->natsConn;
+    rmrMessageBuffer.sendMessage = new NatsMsgBuf();
+    rmrMessageBuffer.rcvMessage  = nullptr;  /* workers don't receive from NATS */
 
     auto *events = (struct epoll_event *) calloc(MAXEVENTS, sizeof(struct epoll_event));
     struct timespec end{0, 0};
     struct timespec start{0, 0};
-
-    rmrMessageBuffer.rcvMessage = rmr_alloc_msg(rmrMessageBuffer.rmrCtx, RECEIVE_XAPP_BUFFER_SIZE);
-    rmrMessageBuffer.sendMessage = rmr_alloc_msg(rmrMessageBuffer.rmrCtx, RECEIVE_XAPP_BUFFER_SIZE);
 
     memcpy(rmrMessageBuffer.ka_message, params->ka_message, params->ka_message_length);
     rmrMessageBuffer.ka_message_len = params->ka_message_length;
@@ -1017,7 +1276,7 @@ void listener(sctp_params_t *params) {
                     }
                     peerInfo->isConnected = false;
                     peerInfo->gotSetup = false;
-                    if (addToEpoll(params->epoll_fd,
+                    if (addToEpoll(tl_worker_epoll_fd,
                                    peerInfo,
                                    (EPOLLIN | EPOLLET),
                                    params->sctpMap, nullptr,
@@ -1029,18 +1288,6 @@ void listener(sctp_params_t *params) {
                         break;
                     }
                     break;
-                }
-            } else if (params->rmrListenFd == events[i].data.fd) {
-                // got message from XAPP
-                //num_of_XAPP_messages.fetch_add(1, std::memory_order_release);
-                num_of_messages.fetch_add(1, std::memory_order_release);
-                if (mdclog_level_get() >= MDCLOG_DEBUG) {
-                    mdclog_write(MDCLOG_DEBUG, "new RMR message");
-                }
-                if (receiveXappMessages(params->sctpMap,
-                                        rmrMessageBuffer,
-                                        message.message.time) != 0) {
-                    mdclog_write(MDCLOG_ERR, "Error handling Xapp message");
                 }
             } else if (params->inotifyFD == events[i].data.fd) {
                 mdclog_write(MDCLOG_INFO, "Got event from inotify (configuration update)");
@@ -1238,7 +1485,7 @@ void handleEinprogressMessages(struct epoll_event &event,
 #if !(defined(UNIT_TEST) || defined(MODULE_TEST))
     peerInfo->isConnected = true;
 
-    if (modifyToEpoll(params->epoll_fd, peerInfo, (EPOLLIN | EPOLLET), params->sctpMap, peerInfo->enodbName,
+    if (modifyToEpoll(tl_worker_epoll_fd, peerInfo, (EPOLLIN | EPOLLET), params->sctpMap, peerInfo->enodbName,
                       peerInfo->mtype) != 0) {
         mdclog_write(MDCLOG_ERR, "epoll_ctl EPOLL_CTL_MOD");
         return;
@@ -1271,7 +1518,7 @@ void handlepoll_error(struct epoll_event &event,
                       ReportingMessages_t &message,
                       RmrMessagesBuffer_t &rmrMessageBuffer,
                       sctp_params_t *params) {
-    if ((event.data.fd != params->rmrListenFd) && (event.data.ptr != nullptr)) {
+    if (event.data.ptr != nullptr) {
         auto *peerInfo = (ConnectedCU_t *)event.data.ptr;
         mdclog_write(MDCLOG_ERR, "epoll error, events %0x on fd %d, RAN NAME : %s",
                      event.events, peerInfo->fileDescriptor, peerInfo->enodbName);
@@ -1455,6 +1702,7 @@ void getRequestMetaData(ReportingMessages_t &message, RmrMessagesBuffer_t &rmrMe
 
 void removeE2ConnectionEntryFromMap(char* enbName)
 {
+    std::lock_guard<std::mutex> lk(connectionHandlingMapMutex);
     if(connectionHandlingPerE2NodeMap.empty())
     {
         mdclog_write(MDCLOG_DEBUG, "connectionHandlingPerE2Node map is empty");
@@ -1771,25 +2019,15 @@ static void buildAndSendSetupRequest(ReportingMessages_t &message,
 //    if (!functionsToAdd_v.empty() || !functionsToModified_v.empty()) {
 //        res = buildXmlData(messageName, ieName, functionsToAdd_v, functionsToModified_v, buffer, (size_t) er.encoded);
 //    }
-    rmr_mbuf_t *rmrMsg;
-//    if (res.length() == 0) {
-//        rmrMsg = rmr_alloc_msg(rmrMessageBuffer.rmrCtx, buffer_size + 256);
-//        rmrMsg->len = snprintf((char *) rmrMsg->payload, RECEIVE_SCTP_BUFFER_SIZE * 2, "%s:%d|%s",
-//                               message.peerInfo->sctpParams->myIP.c_str(),
-//                               message.peerInfo->sctpParams->rmrPort,
-//                               buffer);
-//    } else {
-        rmrMsg = rmr_alloc_msg(rmrMessageBuffer.rmrCtx, (int)res.length() + 256);
-        rmrMsg->len = snprintf((char *) rmrMsg->payload, res.length() + 256, "%s:%d|%s",
-                               message.peerInfo->sctpParams->myIP.c_str(),
-                               message.peerInfo->sctpParams->rmrPort,
-                               res.c_str());
-//    }
+    NatsMsgBuf *rmrMsg = new NatsMsgBuf();
+    rmrMsg->len = snprintf((char *) rmrMsg->payload, sizeof(rmrMsg->payload), "%s:%d|%s",
+                           message.peerInfo->sctpParams->myIP.c_str(),
+                           message.peerInfo->sctpParams->rmrPort,
+                           res.c_str());
 
     if (logLevel >= MDCLOG_DEBUG) {
         mdclog_write(MDCLOG_DEBUG, "Setup request of size %d :\n %s\n", rmrMsg->len, rmrMsg->payload);
     }
-    // send to RMR
     rmrMsg->mtype = message.message.messageType;
     rmrMsg->state = 0;
     rmr_bytes2meid(rmrMsg, (unsigned char *) message.message.enodbName, strlen(message.message.enodbName));
@@ -1797,43 +2035,27 @@ static void buildAndSendSetupRequest(ReportingMessages_t &message,
     static unsigned char tx[32];
     snprintf((char *) tx, sizeof tx, "%15ld", transactionCounter++);
     rmr_bytes2xact(rmrMsg, tx, strlen((const char *) tx));
-#ifndef UNIT_TEST
-    rmrMsg = rmr_send_msg(rmrMessageBuffer.rmrCtx, rmrMsg);
-#endif
-    if (rmrMsg == nullptr) {
-        mdclog_write(MDCLOG_ERR, "RMR failed to send returned nullptr");
-    } else if (rmrMsg->state != 0) {
-        char meid[RMR_MAX_MEID]{};
-        if (rmrMsg->state == RMR_ERR_RETRY) {
-            usleep(5);
-            rmrMsg->state = 0;
-            mdclog_write(MDCLOG_INFO, "RETRY sending Message %d to Xapp from %s",
-                         rmrMsg->mtype, rmr_get_meid(rmrMsg, (unsigned char *) meid));
-#ifndef UNIT_TEST
-            rmrMsg = rmr_send_msg(rmrMessageBuffer.rmrCtx, rmrMsg);
-#endif
-            if (rmrMsg == nullptr) {
-                mdclog_write(MDCLOG_ERR, "RMR failed send returned nullptr");
-            } else if (rmrMsg->state != 0) {
-                mdclog_write(MDCLOG_ERR,
-                             "RMR Retry failed %s sending request %d to Xapp from %s",
-                             translateRmrErrorMessages(rmrMsg->state).c_str(),
-                             rmrMsg->mtype,
-                             rmr_get_meid(rmrMsg, (unsigned char *) meid));
-            }
-        } else {
-            mdclog_write(MDCLOG_ERR, "RMR failed: %s. sending request %d to Xapp from %s",
-                         translateRmrErrorMessages(rmrMsg->state).c_str(),
-                         rmrMsg->mtype,
-                         rmr_get_meid(rmrMsg, (unsigned char *) meid));
+
+    /* publish via NATS */
+    char subject[64];
+    snprintf(subject, sizeof(subject), "e2t.up.%d", rmrMsg->mtype);
+    natsMsg *nMsg = nullptr;
+    natsMsg_Create(&nMsg, subject, nullptr, (const char *)rmrMsg->payload, rmrMsg->len);
+    if (nMsg) {
+        char mtypeStr[16];
+        snprintf(mtypeStr, sizeof(mtypeStr), "%d", rmrMsg->mtype);
+        natsMsgHeader_Set(nMsg, "X-Mtype", mtypeStr);
+        natsMsgHeader_Set(nMsg, "X-Meid",  (const char *)rmrMsg->_meid);
+        natsStatus s = natsConnection_PublishMsg(rmrMessageBuffer.natsConn, nMsg);
+        if (s != NATS_OK) {
+            mdclog_write(MDCLOG_ERR, "NATS setup req publish failed: %s", natsStatus_GetText(s));
         }
+        natsMsg_Destroy(nMsg);
     }
+
     message.peerInfo->gotSetup = true;
     buildJsonMessage(message);
-
-    if (rmrMsg != nullptr) {
-        rmr_free_msg(rmrMsg);
-    }
+    delete rmrMsg;
     free(buffer);
     buffer = nullptr;
 
@@ -2933,6 +3155,7 @@ void asnUnSuccsesfulMsg(E2AP_PDU_t *pdu,
 
 bool getE2tProcedureOngoingStatus(char *enbName, E2NodeConnectionHandling &e2NodeConnectionHandling)
 {
+    std::lock_guard<std::mutex> lk(connectionHandlingMapMutex);
     mdclog_write(MDCLOG_DEBUG, "Inside getE2tProcedureOngoingStatus, Checking for enb %s", enbName);
     if(strcmp(enbName, "") == 0)
     {
@@ -2965,6 +3188,7 @@ bool getE2tProcedureOngoingStatus(char *enbName, E2NodeConnectionHandling &e2Nod
 
 void setE2ProcedureOngoingStatus(char *enbName, E2T_Procedure_States state)
 {
+    std::lock_guard<std::mutex> lk(connectionHandlingMapMutex);
     printEntryPresentInMap();
     if(connectionHandlingPerE2NodeMap.empty())
     {
@@ -2992,6 +3216,7 @@ void setE2ProcedureOngoingStatus(char *enbName, E2T_Procedure_States state)
 
 void insertE2SetupProcedureOngoing(char *enbName, long &transactionID)
 {
+    std::lock_guard<std::mutex> lk(connectionHandlingMapMutex);
     struct E2NodeConnectionHandling e2NodeConnectionHandling;
     e2NodeConnectionHandling.e2tProcedureOngoingStatus = E2_SETUP_PROCEDURE_ONGOING;
     e2NodeConnectionHandling.e2SetupProcedureTransactionId = transactionID;
@@ -3046,6 +3271,7 @@ void insertE2SetupProcedureOngoing(char *enbName, long &transactionID)
 
 E2T_Procedure_States currentE2tProcedureOngoingStatus(char *enbName)
 {
+    std::lock_guard<std::mutex> lk(connectionHandlingMapMutex);
     printEntryPresentInMap();
     if(connectionHandlingPerE2NodeMap.empty())
     {
@@ -3220,49 +3446,29 @@ int sendRequestToXapp(ReportingMessages_t &message,
  *
  * @param pSctpParams
  */
-void getRmrContext(sctp_params_t &pSctpParams) {
-    pSctpParams.rmrCtx = nullptr;
-    pSctpParams.rmrCtx = rmr_init(pSctpParams.rmrAddress, RECEIVE_XAPP_BUFFER_SIZE, RMRFL_NONE);
-    if (pSctpParams.rmrCtx == nullptr) {
-        mdclog_write(MDCLOG_ERR, "Failed to initialize RMR");
+void getNatsContext(sctp_params_t &pSctpParams) {
+    natsOptions *opts = nullptr;
+    natsOptions_Create(&opts);
+    natsOptions_SetURL(opts, pSctpParams.natsUrl);
+    natsOptions_SetMaxReconnect(opts, -1);      /* reconnect forever */
+    natsOptions_SetReconnectWait(opts, 1000);   /* 1 s between attempts */
+    natsOptions_SetNoRandomize(opts, true);
+
+    natsStatus s = natsConnection_Connect(&pSctpParams.natsConn, opts);
+    natsOptions_Destroy(opts);
+
+    if (s != NATS_OK) {
+        mdclog_write(MDCLOG_ERR, "Failed to connect to NATS at %s: %s",
+                     pSctpParams.natsUrl, natsStatus_GetText(s));
+        pSctpParams.natsConn = nullptr;
         return;
     }
-
-    rmr_set_low_latency(pSctpParams.rmrCtx);
-    rmr_set_stimeout(pSctpParams.rmrCtx, 0);    // disable retries for any send operation
-    // we need to find that routing table exist and we can run
-    if (mdclog_level_get() >= MDCLOG_INFO) {
-        mdclog_write(MDCLOG_INFO, "We are after RMR INIT wait for RMR_Ready");
-    }
-    int rmrReady = 0;
-    int count = 0;
-    while (!rmrReady) {
-        if ((rmrReady = rmr_ready(pSctpParams.rmrCtx)) == 0) {
-            sleep(1);
-        }
-        count++;
-        if (count % 60 == 0) {
-            mdclog_write(MDCLOG_INFO, "waiting to RMR ready state for %d seconds", count);
-        }
-    }
-    if (mdclog_level_get() >= MDCLOG_INFO) {
-        mdclog_write(MDCLOG_INFO, "RMR running");
-    }
-    rmr_init_trace(pSctpParams.rmrCtx, 200);
-    // get the RMR fd for the epoll
-    pSctpParams.rmrListenFd = rmr_get_rcvfd(pSctpParams.rmrCtx);
-    struct epoll_event event{};
-    // add RMR fd to epoll
-    event.events = (EPOLLIN);
-    event.data.fd = pSctpParams.rmrListenFd;
-    // add listening RMR FD to epoll
-    if (epoll_ctl(pSctpParams.epoll_fd, EPOLL_CTL_ADD, pSctpParams.rmrListenFd, &event)) {
-        mdclog_write(MDCLOG_ERR, "Failed to add RMR descriptor to epoll");
-        close(pSctpParams.rmrListenFd);
-        rmr_close(pSctpParams.rmrCtx);
-        pSctpParams.rmrCtx = nullptr;
-    }
+    mdclog_write(MDCLOG_INFO, "NATS connected to %s", pSctpParams.natsUrl);
+    /* No fd to add to epoll — NATS downstream handled by natsDispatchThread */
 }
+
+/* Keep old name as alias so call sites in main() compile unchanged */
+void getRmrContext(sctp_params_t &p) { getNatsContext(p); }
 
 /**
  *
@@ -3336,39 +3542,24 @@ int PER_FromXML(ReportingMessages_t &message, RmrMessagesBuffer_t &rmrMessageBuf
  * @param ts
  * @return
  */
+/*
+ * receiveXappMessages — called by natsDispatchThread with rmrMessageBuffer.rcvMessage
+ * pre-filled from a NATS message (mtype, len, payload, _meid already set).
+ */
 int receiveXappMessages(Sctp_Map_t *sctpMap,
                         RmrMessagesBuffer_t &rmrMessageBuffer,
                         struct timespec &ts) {
     int loglevel = mdclog_level_get();
     if (rmrMessageBuffer.rcvMessage == nullptr) {
-        //we have error
-        mdclog_write(MDCLOG_ERR, "RMR Allocation message, %s", strerror(errno));
+        mdclog_write(MDCLOG_ERR, "rcvMessage buffer is null");
         return negativeOne;
     }
 
-//    if (loglevel >= MDCLOG_DEBUG) {
-//        mdclog_write(MDCLOG_DEBUG, "Call to rmr_rcv_msg");
-//    }
-    rmrMessageBuffer.rcvMessage = rmr_rcv_msg(rmrMessageBuffer.rmrCtx, rmrMessageBuffer.rcvMessage);
-    if (rmrMessageBuffer.rcvMessage == nullptr) {
-        mdclog_write(MDCLOG_ERR, "RMR Receiving message with null pointer, Reallocated rmr message buffer");
-        rmrMessageBuffer.rcvMessage = rmr_alloc_msg(rmrMessageBuffer.rmrCtx, RECEIVE_XAPP_BUFFER_SIZE);
-        return -2;
-    }
     ReportingMessages_t message;
     message.message.direction = 'D';
     message.message.time.tv_nsec = ts.tv_nsec;
     message.message.time.tv_sec = ts.tv_sec;
 
-    // get message payload
-    //auto msgData = msg->payload;
-#ifdef UNIT_TEST
-    rmrMessageBuffer.rcvMessage->state = 0;
-#endif
-    if (rmrMessageBuffer.rcvMessage->state != numberZero) {
-        mdclog_write(MDCLOG_ERR, "RMR Receiving message with stat = %d", rmrMessageBuffer.rcvMessage->state);
-        return negativeOne;
-    }
     rmr_get_meid(rmrMessageBuffer.rcvMessage, (unsigned char *)message.message.enodbName);
     message.peerInfo = (ConnectedCU_t *) sctpMap->find(message.message.enodbName);
     if (message.peerInfo == nullptr) {
@@ -3730,53 +3921,36 @@ if (message.peerInfo->sctpParams->e2tCounters[OUT_UN_SUCC][BYTES_COUNTER][Proced
             break;
         }
         case E2_TERM_KEEP_ALIVE_REQ: {
-            // send message back
-            rmr_bytes2payload(rmrMessageBuffer.sendMessage,
-                              (unsigned char *)rmrMessageBuffer.ka_message,
-                              rmrMessageBuffer.ka_message_len);
-            rmrMessageBuffer.sendMessage->mtype = E2_TERM_KEEP_ALIVE_RESP;
-            rmrMessageBuffer.sendMessage->state = numberZero;
-            static unsigned char tx[32];
-            auto txLen = snprintf((char *) tx, sizeof tx, "%15ld", transactionCounter++);
-            rmr_bytes2xact(rmrMessageBuffer.sendMessage, tx, txLen);
-#if !(defined(UNIT_TEST) || defined(MODULE_TEST))
-            rmrMessageBuffer.sendMessage = rmr_send_msg(rmrMessageBuffer.rmrCtx, rmrMessageBuffer.sendMessage);
-#endif
-            if (rmrMessageBuffer.sendMessage == nullptr) {
-                rmrMessageBuffer.sendMessage = rmr_alloc_msg(rmrMessageBuffer.rmrCtx, RECEIVE_XAPP_BUFFER_SIZE);
-                mdclog_write(MDCLOG_ERR, "Failed to send E2_TERM_KEEP_ALIVE_RESP RMR message returned NULL");
-            } else if (rmrMessageBuffer.sendMessage->state != numberZero)  {
-                mdclog_write(MDCLOG_ERR, "Failed to send E2_TERM_KEEP_ALIVE_RESP, on RMR state = %d ( %s)",
-                             rmrMessageBuffer.sendMessage->state, translateRmrErrorMessages(rmrMessageBuffer.sendMessage->state).c_str());
-            } else if (loglevel >= MDCLOG_DEBUG) {
-                mdclog_write(MDCLOG_DEBUG, "Got Keep Alive Request send : %s", rmrMessageBuffer.ka_message);
+            /* Publish keep-alive response via NATS */
+            {
+                char kaSubject[32];
+                snprintf(kaSubject, sizeof(kaSubject), "e2t.up.%d", E2_TERM_KEEP_ALIVE_RESP);
+                natsStatus ks = natsConnection_Publish(rmrMessageBuffer.natsConn,
+                                                       kaSubject,
+                                                       rmrMessageBuffer.ka_message,
+                                                       rmrMessageBuffer.ka_message_len);
+                if (ks != NATS_OK) {
+                    mdclog_write(MDCLOG_ERR, "Failed to publish E2_TERM_KEEP_ALIVE_RESP: %s", natsStatus_GetText(ks));
+                } else if (loglevel >= MDCLOG_DEBUG) {
+                    mdclog_write(MDCLOG_DEBUG, "Got Keep Alive Request, published RESP: %s", rmrMessageBuffer.ka_message);
+                }
             }
-
             break;
         }
         case RIC_HEALTH_CHECK_REQ: {
             static int counter = numberZero;
-            // send message back
-            rmr_bytes2payload(rmrMessageBuffer.rcvMessage,
-                              (unsigned char *)"OK",
-                              numberTwo);
-            rmrMessageBuffer.rcvMessage->mtype = RIC_HEALTH_CHECK_RESP;
-            rmrMessageBuffer.rcvMessage->state = numberZero;
-            static unsigned char tx[32];
-            auto txLen = snprintf((char *) tx, sizeof tx, "%15ld", transactionCounter++);
-            rmr_bytes2xact(rmrMessageBuffer.rcvMessage, tx, txLen);
-            rmrMessageBuffer.rcvMessage = rmr_rts_msg(rmrMessageBuffer.rmrCtx, rmrMessageBuffer.rcvMessage);
-            //rmrMessageBuffer.sendMessage = rmr_send_msg(rmrMessageBuffer.rmrCtx, rmrMessageBuffer.sendMessage);
-            if (rmrMessageBuffer.rcvMessage == nullptr) {
-                rmrMessageBuffer.rcvMessage = rmr_alloc_msg(rmrMessageBuffer.rmrCtx, RECEIVE_XAPP_BUFFER_SIZE);
-                mdclog_write(MDCLOG_ERR, "Failed to send RIC_HEALTH_CHECK_RESP RMR message returned NULL");
-            } else if (rmrMessageBuffer.rcvMessage->state != numberZero)  {
-                mdclog_write(MDCLOG_ERR, "Failed to send RIC_HEALTH_CHECK_RESP, on RMR state = %d ( %s)",
-                             rmrMessageBuffer.rcvMessage->state, translateRmrErrorMessages(rmrMessageBuffer.rcvMessage->state).c_str());
-            } else if (loglevel >= MDCLOG_DEBUG && (++counter % 100 == numberZero)) {
-                mdclog_write(MDCLOG_DEBUG, "Got %d RIC_HEALTH_CHECK_REQ Request send : OK", counter);
+            /* Publish health check response via NATS */
+            {
+                char hcSubject[32];
+                snprintf(hcSubject, sizeof(hcSubject), "e2t.up.%d", RIC_HEALTH_CHECK_RESP);
+                natsStatus hs = natsConnection_Publish(rmrMessageBuffer.natsConn,
+                                                       hcSubject, "OK", 2);
+                if (hs != NATS_OK) {
+                    mdclog_write(MDCLOG_ERR, "Failed to publish RIC_HEALTH_CHECK_RESP: %s", natsStatus_GetText(hs));
+                } else if (loglevel >= MDCLOG_DEBUG && (++counter % 100 == numberZero)) {
+                    mdclog_write(MDCLOG_DEBUG, "Got %d RIC_HEALTH_CHECK_REQ, published OK", counter);
+                }
             }
-
             break;
         }
 
@@ -3954,87 +4128,44 @@ int modifyToEpoll(int epoll_fd,
 
 
 int sendRmrMessage(RmrMessagesBuffer_t &rmrMessageBuffer, ReportingMessages_t &message) {
-    buildJsonMessage(message);
-#ifndef UNIT_TEST
-    rmrMessageBuffer.sendMessage = rmr_send_msg(rmrMessageBuffer.rmrCtx, rmrMessageBuffer.sendMessage);
-#else
-    rmrMessageBuffer.sendMessage->state = RMR_ERR_RETRY;
-#endif
-    if (rmrMessageBuffer.sendMessage == nullptr) {
-        rmrMessageBuffer.sendMessage = rmr_alloc_msg(rmrMessageBuffer.rmrCtx, RECEIVE_XAPP_BUFFER_SIZE);
-        mdclog_write(MDCLOG_ERR, "RMR failed send message returned with NULL pointer");
+    /* file logging disabled */
+    (void)message;
+
+    char subject[64];
+    snprintf(subject, sizeof(subject), "e2t.up.%d", rmrMessageBuffer.sendMessage->mtype);
+
+    /* Build a NATS message with metadata headers */
+    natsMsg *nMsg = nullptr;
+    natsStatus s = natsMsg_Create(&nMsg, subject, nullptr,
+                                  (const char *)rmrMessageBuffer.sendMessage->payload,
+                                  rmrMessageBuffer.sendMessage->len);
+    if (s != NATS_OK) {
+        mdclog_write(MDCLOG_ERR, "NATS msg create failed: %s", natsStatus_GetText(s));
         return negativeOne;
     }
 
-    if (rmrMessageBuffer.sendMessage->state != numberZero) {
-        char meid[RMR_MAX_MEID]{};
-        if (rmrMessageBuffer.sendMessage->state == RMR_ERR_RETRY) {
-            usleep(numberFive);
-            rmrMessageBuffer.sendMessage->state = numberZero;
-            mdclog_write(MDCLOG_INFO, "RETRY sending Message type %d to Xapp from %s",
-                         rmrMessageBuffer.sendMessage->mtype,
-                         rmr_get_meid(rmrMessageBuffer.sendMessage, (unsigned char *)meid));
-#ifndef UNIT_TEST
-            rmrMessageBuffer.sendMessage = rmr_send_msg(rmrMessageBuffer.rmrCtx, rmrMessageBuffer.sendMessage);
-#endif
-            if (rmrMessageBuffer.sendMessage == nullptr) {
-                mdclog_write(MDCLOG_ERR, "RMR failed send message returned with NULL pointer");
-                rmrMessageBuffer.sendMessage = rmr_alloc_msg(rmrMessageBuffer.rmrCtx, RECEIVE_XAPP_BUFFER_SIZE);
-                return negativeOne;
-            } else if (rmrMessageBuffer.sendMessage->state != numberZero) {
-                mdclog_write(MDCLOG_ERR,
-                             "Message state %s while sending request %d to Xapp from %s after retry of 10 microseconds",
-                             translateRmrErrorMessages(rmrMessageBuffer.sendMessage->state).c_str(),
-                             rmrMessageBuffer.sendMessage->mtype,
-                             rmr_get_meid(rmrMessageBuffer.sendMessage, (unsigned char *)meid));
-                auto rc = rmrMessageBuffer.sendMessage->state;
-                return rc;
-            }
-        } else {
-            mdclog_write(MDCLOG_ERR, "Message state %s while sending request %d to Xapp from %s",
-                         translateRmrErrorMessages(rmrMessageBuffer.sendMessage->state).c_str(),
-                         rmrMessageBuffer.sendMessage->mtype,
-                         rmr_get_meid(rmrMessageBuffer.sendMessage, (unsigned char *)meid));
-            return rmrMessageBuffer.sendMessage->state;
-        }
+    char mtypeStr[16];
+    snprintf(mtypeStr, sizeof(mtypeStr), "%d", rmrMessageBuffer.sendMessage->mtype);
+    natsMsgHeader_Set(nMsg, "X-Mtype", mtypeStr);
+    natsMsgHeader_Set(nMsg, "X-Meid",  (const char *)rmrMessageBuffer.sendMessage->_meid);
+
+    s = natsConnection_PublishMsg(rmrMessageBuffer.natsConn, nMsg);
+    natsMsg_Destroy(nMsg);
+
+    if (s != NATS_OK) {
+        mdclog_write(MDCLOG_ERR, "NATS publish failed (mtype=%d meid=%s): %s",
+                     rmrMessageBuffer.sendMessage->mtype,
+                     rmrMessageBuffer.sendMessage->_meid,
+                     natsStatus_GetText(s));
+        return negativeOne;
     }
-    return 0;
+    rmrMessageBuffer.sendMessage->state = numberZero;
+    return numberZero;
 }
 
 void buildJsonMessage(ReportingMessages_t &message) {
-#ifdef UNIT_TEST
-    jsonTrace = true;
-#endif
-    if (jsonTrace) {
-        message.outLen = sizeof(message.base64Data);
-        base64::encode((const unsigned char *) message.message.asndata,
-                       (const int) message.message.asnLength,
-                       message.base64Data,
-                       message.outLen);
-        if (mdclog_level_get() >= MDCLOG_DEBUG) {
-            mdclog_write(MDCLOG_DEBUG, "Tracing: ASN length = %d, base64 message length = %d ",
-                         (int) message.message.asnLength,
-                         (int) message.outLen);
-        }
-
-        snprintf(message.buffer, sizeof(message.buffer),
-                 "{\"header\": {\"ts\": \"%ld.%09ld\","
-                 "\"ranName\": \"%s\","
-                 "\"messageType\": %d,"
-                 "\"direction\": \"%c\"},"
-                 "\"base64Length\": %d,"
-                 "\"asnBase64\": \"%s\"}",
-                 message.message.time.tv_sec,
-                 message.message.time.tv_nsec,
-                 message.message.enodbName,
-                 message.message.messageType,
-                 message.message.direction,
-                 (int) message.outLen,
-                 message.base64Data);
-        static src::logger_mt &lg = my_logger::get();
-
-        BOOST_LOG(lg) << message.buffer;
-    }
+    /* file logging disabled */
+    (void)message;
 }
 
 
